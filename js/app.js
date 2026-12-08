@@ -1,4 +1,10 @@
-const KEY = "na-zavtra-v1";
+const KEY = "na-zavtra-v2";
+const KEY_V1 = "na-zavtra-v1";
+const SLOTS = ["breakfast", "lunch", "dinner"];
+const SLOT_LABEL = { breakfast: "Завтрак", lunch: "Обед", dinner: "Ужин" };
+const SLOT_SHORT = { breakfast: "завтр.", lunch: "обед", dinner: "ужин" };
+const SLOT_MEAL = { breakfast: "завтрак", lunch: "обед", dinner: "ужин" };
+const PROTEIN_TAGS = ["курица", "говядина", "свинина", "фарш", "индейка", "рыба"];
 const VIEWS = ["tomorrow", "pantry", "wishes", "month", "history"];
 const MONTHS_GEN = ["января", "февраля", "марта", "апреля", "мая", "июня", "июля", "августа", "сентября", "октября", "ноября", "декабря"];
 const MONTHS_NOM = ["Январь", "Февраль", "Март", "Апрель", "Май", "Июнь", "Июль", "Август", "Сентябрь", "Октябрь", "Ноябрь", "Декабрь"];
@@ -30,6 +36,7 @@ const STOP = new Set(["хочу", "что", "нибудь", "чтонибудь"
 
 let state;
 let openDate = null;
+let sheetSlot = "lunch";
 let replanTimer = 0;
 
 function esc(value) {
@@ -126,6 +133,42 @@ function recipeById(id) {
   return RECIPES.find((recipe) => recipe.id === id) || null;
 }
 
+function defaultSlotEntry() {
+  return { recipeId: null, status: "planned", pinned: false, note: "" };
+}
+
+function emptyDay() {
+  return Object.fromEntries(SLOTS.map((slot) => [slot, defaultSlotEntry()]));
+}
+
+function isLegacyDay(day) {
+  return Boolean(day && typeof day === "object" && "recipeId" in day && !SLOTS.some((slot) => day[slot]));
+}
+
+function normalizeSlotEntry(raw) {
+  const base = defaultSlotEntry();
+  if (!raw || typeof raw !== "object") return base;
+  base.recipeId = typeof raw.recipeId === "string" && recipeById(raw.recipeId) ? raw.recipeId : null;
+  base.status = raw.status === "cooked" || raw.status === "skipped" ? raw.status : "planned";
+  base.pinned = Boolean(raw.pinned);
+  base.note = typeof raw.note === "string" ? raw.note.slice(0, 80) : "";
+  return base;
+}
+
+function normalizeDay(day) {
+  if (!day || typeof day !== "object") return emptyDay();
+  if (isLegacyDay(day)) {
+    const next = emptyDay();
+    next.lunch = normalizeSlotEntry(day);
+    return next;
+  }
+  const next = emptyDay();
+  SLOTS.forEach((slot) => {
+    next[slot] = normalizeSlotEntry(day[slot]);
+  });
+  return next;
+}
+
 function defaultState() {
   const now = new Date();
   return {
@@ -139,7 +182,8 @@ function defaultState() {
     view: "tomorrow",
     year: now.getFullYear(),
     month: now.getMonth(),
-    shuffle: 0
+    shuffle: 0,
+    focusSlot: "lunch"
   };
 }
 
@@ -149,22 +193,44 @@ function clampMinutes(value) {
   return Math.min(120, Math.max(15, Math.round(n / 5) * 5));
 }
 
+function rollToken(dateKey, slot) {
+  return `${dateKey}:${slot}`;
+}
+
+function mergeRawV1(base, v1) {
+  if (!v1 || typeof v1 !== "object") return base;
+  if (!Object.keys(base.days || {}).length && v1.days && typeof v1.days === "object") {
+    base.days = v1.days;
+  }
+  if (!base.pantry.length && Array.isArray(v1.pantry)) base.pantry = v1.pantry;
+  if (!base.wishText && typeof v1.wishText === "string") base.wishText = v1.wishText;
+  if (!base.chips.length && Array.isArray(v1.chips)) base.chips = v1.chips;
+  if (!base.avoid.length && Array.isArray(v1.avoid)) base.avoid = v1.avoid;
+  if (base.shuffle === 0 && Number.isInteger(v1.shuffle)) base.shuffle = v1.shuffle;
+  if (base.maxMinutes === 120 && v1.maxMinutes != null) base.maxMinutes = clampMinutes(v1.maxMinutes);
+  return base;
+}
+
 function load() {
   const base = defaultState();
   try {
-    const raw = JSON.parse(localStorage.getItem(KEY) || "null");
-    if (!raw || typeof raw !== "object") return base;
+    let raw = JSON.parse(localStorage.getItem(KEY) || "null");
+    if (!raw || typeof raw !== "object") raw = {};
+    const v1 = JSON.parse(localStorage.getItem(KEY_V1) || "null");
+    raw = mergeRawV1({ ...raw }, v1);
     base.pantry = Array.isArray(raw.pantry) ? raw.pantry.filter((item) => typeof item === "string").slice(0, 80) : [];
     base.wishText = typeof raw.wishText === "string" ? raw.wishText.slice(0, 500) : "";
     base.chips = Array.isArray(raw.chips) ? raw.chips.filter((item) => CHIPS.some((chip) => chip.id === item)) : [];
     base.maxMinutes = clampMinutes(raw.maxMinutes);
-    base.days = raw.days && typeof raw.days === "object" ? raw.days : {};
+    const days = raw.days && typeof raw.days === "object" ? raw.days : {};
+    base.days = Object.fromEntries(Object.entries(days).map(([key, day]) => [key, normalizeDay(day)]));
     base.dayRoll = raw.dayRoll && typeof raw.dayRoll === "object" ? raw.dayRoll : {};
     base.avoid = Array.isArray(raw.avoid) ? raw.avoid.filter((item) => typeof item === "string") : [];
     base.view = raw.view === "chart" ? "history" : (VIEWS.includes(raw.view) ? raw.view : "tomorrow");
     base.year = Number.isInteger(raw.year) ? raw.year : base.year;
     base.month = Number.isInteger(raw.month) && raw.month >= 0 && raw.month <= 11 ? raw.month : base.month;
     base.shuffle = Number.isInteger(raw.shuffle) ? raw.shuffle : 0;
+    base.focusSlot = SLOTS.includes(raw.focusSlot) ? raw.focusSlot : "lunch";
     return base;
   } catch (error) {
     return defaultState();
@@ -177,6 +243,22 @@ function save() {
   } catch (error) {
     /* меню останется до обновления страницы */
   }
+}
+
+function dayEntry(dateKey, slot) {
+  const day = state.days[dateKey];
+  if (!day) return null;
+  return day[slot] || null;
+}
+
+function slotRecipe(dateKey, slot) {
+  const entry = dayEntry(dateKey, slot);
+  return entry && recipeById(entry.recipeId);
+}
+
+function ensureDay(dateKey) {
+  if (!state.days[dateKey]) state.days[dateKey] = emptyDay();
+  return state.days[dateKey];
 }
 
 function buildStems(recipe) {
@@ -243,6 +325,52 @@ function matchesToken(recipe, token) {
   return false;
 }
 
+function isBreakfastOnly(recipe) {
+  const meals = recipe.meals || [];
+  return meals.length > 0 && meals.every((meal) => meal === "завтрак");
+}
+
+function recipeProtein(recipe) {
+  if (!recipe) return null;
+  const hay = norm(`${recipe.words || ""} ${recipe.name} ${recipe.ingredients.map((item) => item.name).join(" ")}`);
+  for (const tag of PROTEIN_TAGS) {
+    if (hay.includes(tag)) return tag;
+  }
+  if (recipe.fish) return "рыба";
+  return null;
+}
+
+function balanceAdjust(recipe, slot, otherRecipes) {
+  let adj = 0;
+  const others = (otherRecipes || []).filter(Boolean);
+  const mealTag = SLOT_MEAL[slot];
+
+  if (others.some((item) => item.id === recipe.id)) adj -= 200;
+  if (others.some((item) => item.sweet) && recipe.sweet) adj -= 85;
+
+  if (others.some((item) => item.kind === recipe.kind)) adj -= 36;
+
+  const protein = recipeProtein(recipe);
+  if (protein && others.some((item) => recipeProtein(item) === protein)) adj -= 48;
+
+  if (slot === "breakfast") {
+    if (recipe.meals.includes("завтрак") || recipe.kind === "завтрак") adj += 22;
+    else adj -= 14;
+  } else if (isBreakfastOnly(recipe) && (recipe.sweet || recipe.kind === "завтрак")) {
+    adj -= 78;
+  } else {
+    if (recipe.meals.includes(mealTag)) adj += 14;
+    else if (recipe.meals.length && !recipe.meals.includes(mealTag)) adj -= 8;
+  }
+
+  const heavySibling = others.some((item) => item.calories >= 550);
+  if (heavySibling) {
+    if (recipe.calories >= 550) adj -= 28;
+    if (recipe.calories <= 420) adj += 16;
+  }
+  return adj;
+}
+
 function scoreRecipe(recipe) {
   let score = 10;
   const chips = new Set(state.chips);
@@ -282,17 +410,20 @@ function scoreRecipe(recipe) {
   return score;
 }
 
-function rank(dateKey) {
+function rank(dateKey, slot, sameDayOthers) {
+  const others = sameDayOthers || [];
   return RECIPES.map((recipe) => {
-    const jitter = (hash(`${dateKey}:${recipe.id}:${state.shuffle || 0}`) % 100) / 100 * 8;
-    return { recipe, score: scoreRecipe(recipe) + jitter };
+    const jitter = (hash(`${dateKey}:${slot}:${recipe.id}:${state.shuffle || 0}`) % 100) / 100 * 8;
+    const score = scoreRecipe(recipe) + balanceAdjust(recipe, slot, others) + jitter;
+    return { recipe, score };
   }).sort((a, b) => b.score - a.score);
 }
 
-function choose(dateKey, recentIds) {
+function choose(dateKey, slot, recentIds, sameDayIds) {
   const recent = new Set((recentIds || []).filter(Boolean));
   const avoid = new Set(state.avoid);
-  const ranked = rank(dateKey);
+  const sameDayRecipes = (sameDayIds || []).map((id) => recipeById(id)).filter(Boolean);
+  const ranked = rank(dateKey, slot, sameDayRecipes);
   const notAvoid = ranked.filter((item) => !avoid.has(item.recipe.id));
   const base = notAvoid.length ? notAvoid : ranked;
   const fresh = base.filter((item) => !recent.has(item.recipe.id));
@@ -302,16 +433,20 @@ function choose(dateKey, recentIds) {
   if (!pool.length) pool = source.slice(0, 1);
   pool = pool.slice(0, 4);
   if (!pool.length) return RECIPES[0];
-  const index = hash(`${dateKey}|${state.dayRoll[dateKey] || 0}`) % pool.length;
+  const index = hash(`${dateKey}|${slot}|${state.dayRoll[rollToken(dateKey, slot)] || 0}`) % pool.length;
   return pool[index].recipe;
+}
+
+function collectDayIds(day) {
+  if (!day) return [];
+  return SLOTS.map((slot) => day[slot]?.recipeId).filter(Boolean);
 }
 
 function idsAround(dateValue, back) {
   const ids = [];
   const date = typeof dateValue === "string" ? parseISO(dateValue) : dateValue;
   for (let i = back; i >= 1; i -= 1) {
-    const id = state.days[iso(addDays(date, -i))]?.recipeId;
-    if (id) ids.push(id);
+    ids.push(...collectDayIds(state.days[iso(addDays(date, -i))]));
   }
   return ids;
 }
@@ -320,10 +455,32 @@ function forwardIds(dateValue, count) {
   const ids = [];
   const date = typeof dateValue === "string" ? parseISO(dateValue) : dateValue;
   for (let i = 1; i <= count; i += 1) {
-    const id = state.days[iso(addDays(date, i))]?.recipeId;
-    if (id) ids.push(id);
+    ids.push(...collectDayIds(state.days[iso(addDays(date, i))]));
   }
   return ids;
+}
+
+function nearbyIds(key, slot, assigned) {
+  const ids = [];
+  const date = parseISO(key);
+  SLOTS.forEach((s) => {
+    if (s === slot) return;
+    const id = assigned[key]?.[s];
+    if (id) ids.push(id);
+  });
+  for (let i = -8; i <= 8; i += 1) {
+    if (!i) continue;
+    const dayKey = iso(addDays(date, i));
+    SLOTS.forEach((s) => {
+      const id = assigned[dayKey]?.[s];
+      if (id) ids.push(id);
+    });
+  }
+  return ids;
+}
+
+function slotLocked(entry) {
+  return Boolean(entry && entry.recipeId && recipeById(entry.recipeId) && (entry.pinned || entry.status === "cooked" || entry.status === "skipped"));
 }
 
 function planEnd() {
@@ -350,31 +507,41 @@ function replan(fromDate, toDate) {
   });
   const assigned = {};
   keys.forEach((key) => {
-    const existing = state.days[key];
-    if (existing && recipeById(existing.recipeId) && (existing.pinned || existing.status === "cooked" || existing.status === "skipped")) {
-      assigned[key] = existing.recipeId;
-    }
+    const day = normalizeDay(state.days[key]);
+    state.days[key] = day;
+    assigned[key] = {};
+    SLOTS.forEach((slot) => {
+      if (slotLocked(day[slot])) assigned[key][slot] = day[slot].recipeId;
+    });
   });
   for (let i = 1; i <= 8; i += 1) {
     const pastKey = iso(addDays(start, -i));
-    const pastId = state.days[pastKey]?.recipeId;
-    if (pastId && recipeById(pastId)) assigned[pastKey] = pastId;
+    const pastDay = state.days[pastKey];
+    if (!pastDay) continue;
+    assigned[pastKey] = assigned[pastKey] || {};
+    SLOTS.forEach((slot) => {
+      const id = pastDay[slot]?.recipeId;
+      if (id && recipeById(id)) assigned[pastKey][slot] = id;
+    });
   }
-  const nearby = (key) => {
-    const date = parseISO(key);
-    const ids = [];
-    for (let i = -8; i <= 8; i += 1) {
-      if (!i) continue;
-      const id = assigned[iso(addDays(date, i))];
-      if (id) ids.push(id);
-    }
-    return ids;
-  };
   keys.forEach((key) => {
-    if (assigned[key] && state.days[key] && (state.days[key].pinned || state.days[key].status === "cooked" || state.days[key].status === "skipped")) return;
-    const recipe = choose(key, nearby(key));
-    state.days[key] = { recipeId: recipe.id, status: "planned", pinned: false };
-    assigned[key] = recipe.id;
+    const day = ensureDay(key);
+    SLOTS.forEach((slot) => {
+      const prev = day[slot];
+      if (slotLocked(prev)) {
+        assigned[key][slot] = prev.recipeId;
+        return;
+      }
+      const sameDayIds = SLOTS.filter((s) => s !== slot).map((s) => assigned[key][s]).filter(Boolean);
+      const recipe = choose(key, slot, nearbyIds(key, slot, assigned), sameDayIds);
+      day[slot] = {
+        recipeId: recipe.id,
+        status: "planned",
+        pinned: false,
+        note: prev?.note || ""
+      };
+      assigned[key][slot] = recipe.id;
+    });
   });
   save();
 }
@@ -383,7 +550,7 @@ function refreshPlan() {
   replan(startOfDay(new Date()), planEnd());
 }
 
-function explain(recipe) {
+function explain(recipe, slot) {
   const reasons = [];
   const { include } = parseWish(state.wishText);
   const got = recipe.ingredients.filter((item) => pantryHas(item.name));
@@ -396,6 +563,8 @@ function explain(recipe) {
   }
   const hits = include.filter((token) => matchesToken(recipe, token));
   if (hits.length) reasons.push(`к запросу «${hits.slice(0, 2).join(", ")}»`);
+  if (slot === "breakfast" && (recipe.meals.includes("завтрак") || recipe.kind === "завтрак")) reasons.push("подходит на завтрак");
+  if (slot && slot !== "breakfast" && recipe.meals.includes(SLOT_MEAL[slot])) reasons.push(`обычно едят на ${SLOT_MEAL[slot]}`);
   if (state.chips.includes("быстрое") && recipe.minutes <= 30) reasons.push("успеете быстро");
   if (state.chips.includes("лёгкое") && recipe.calories <= 420) reasons.push("лёгкая порция");
   if (state.chips.includes("сытное") && recipe.calories >= 520) reasons.push("сытно");
@@ -441,19 +610,39 @@ function stepsBlock(recipe, open = false) {
   return `<details class="steps"${open ? " open" : ""}><summary>Как готовить · ${recipe.steps.length} ${plural(recipe.steps.length, "шаг", "шага", "шагов")}</summary><ol>${recipe.steps.map((step) => `<li>${esc(step)}</li>`).join("")}</ol>${tip}</details>`;
 }
 
+function dayCalories(dateKey) {
+  return SLOTS.reduce((sum, slot) => {
+    const entry = dayEntry(dateKey, slot);
+    if (!entry || entry.status === "skipped") return sum;
+    const recipe = recipeById(entry.recipeId);
+    return sum + (recipe?.calories || 0);
+  }, 0);
+}
+
+function daySummaryNames(dateKey) {
+  return SLOTS.map((slot) => {
+    const recipe = slotRecipe(dateKey, slot);
+    return recipe ? `${SLOT_SHORT[slot]} ${recipe.name}` : null;
+  }).filter(Boolean);
+}
+
 function todayBand() {
   const today = startOfDay(new Date());
   const key = iso(today);
-  const entry = state.days[key];
-  const recipe = entry && recipeById(entry.recipeId);
-  if (!recipe) return "";
-  if (entry.status === "cooked") {
-    return `<section class="today cooked"><div><span>Сегодня было</span><strong>${esc(recipe.name)}</strong></div><button type="button" data-action="open-day" data-date="${key}">Открыть</button></section>`;
-  }
-  if (entry.status === "skipped") {
-    return `<section class="today"><div><span>Сегодня</span><strong>Без готовки</strong></div><button type="button" data-action="open-day" data-date="${key}">Выбрать блюдо</button></section>`;
-  }
-  return `<section class="today"><div><span>Сегодня можно съесть</span><strong>${esc(recipe.name)}</strong></div><button type="button" class="primary" data-action="cook" data-date="${key}">Уже съели</button></section>`;
+  const parts = SLOTS.map((slot) => {
+    const entry = dayEntry(key, slot);
+    const recipe = entry && recipeById(entry.recipeId);
+    if (!recipe) return "";
+    const label = SLOT_SHORT[slot];
+    if (entry.status === "skipped") return `<span>${label}: без готовки</span>`;
+    return `<span>${label}: ${esc(recipe.name)}</span>`;
+  }).filter(Boolean).join("");
+  if (!parts) return "";
+  const allCooked = SLOTS.every((slot) => {
+    const entry = dayEntry(key, slot);
+    return !entry?.recipeId || entry.status === "cooked" || entry.status === "skipped";
+  });
+  return `<section class="today ${allCooked ? "cooked" : ""}"><div><span>Сегодня</span><div class="today-meals">${parts}</div></div><button type="button" data-action="open-day" data-date="${key}">Открыть</button></section>`;
 }
 
 function weekStrip() {
@@ -462,43 +651,70 @@ function weekStrip() {
   for (let i = 0; i < 7; i += 1) {
     const date = addDays(today, i);
     const key = iso(date);
-    const recipe = recipeById(state.days[key]?.recipeId);
+    const names = daySummaryNames(key);
     const label = i === 0 ? "сегодня" : i === 1 ? "завтра" : weekdayMon(date);
-    cells.push(`<button type="button" class="week-day ${i === 1 ? "is-tomorrow" : ""}" data-action="open-day" data-date="${key}"><span class="wd">${label}</span><span class="wn">${date.getDate()}</span><span class="wr">${recipe ? esc(recipe.name) : "—"}</span></button>`);
+    cells.push(`<button type="button" class="week-day ${i === 1 ? "is-tomorrow" : ""}" data-action="open-day" data-date="${key}"><span class="wd">${label}</span><span class="wn">${date.getDate()}</span><span class="wr">${names.length ? esc(names.join(" · ")) : "—"}</span></button>`);
   }
   return `<div class="week">${cells.join("")}</div>`;
+}
+
+function mealCard(dateKey, slot) {
+  const entry = dayEntry(dateKey, slot);
+  const recipe = entry && recipeById(entry.recipeId);
+  const active = slot === state.focusSlot ? "is-focus" : "";
+  const pinned = entry?.pinned ? "is-pinned" : "";
+  const title = recipe ? esc(recipe.name) : "—";
+  const meta = recipe ? `${recipe.calories} ккал` : "";
+  return `<button type="button" class="meal-card ${active} ${pinned}" data-action="focus-slot" data-slot="${slot}"><span class="meal-slot">${esc(SLOT_LABEL[slot])}</span><strong>${title}</strong><span class="meal-meta">${meta}</span></button>`;
+}
+
+function tomorrowShopping(recipes) {
+  const union = [];
+  recipes.forEach((recipe) => {
+    recipe.ingredients.forEach((item) => {
+      if (!union.some((row) => sameFood(row.name, item.name))) union.push(item);
+    });
+  });
+  const miss = union.filter((item) => !pantryHas(item.name));
+  if (!state.pantry.length) return { text: "Кладовая пока пустая — ниже полный список продуктов.", ok: false };
+  if (miss.length) return { text: `Докупить: ${miss.map((item) => item.name).join(", ")}`, ok: false };
+  return { text: "Все основные продукты уже есть.", ok: true };
 }
 
 function renderTomorrow() {
   const date = addDays(startOfDay(new Date()), 1);
   const key = iso(date);
-  const entry = state.days[key];
+  ensureDay(key);
+  const focus = SLOTS.includes(state.focusSlot) ? state.focusSlot : "lunch";
+  const entry = dayEntry(key, focus);
   const recipe = entry && recipeById(entry.recipeId);
+  const dayRecipes = SLOTS.map((slot) => slotRecipe(key, slot)).filter(Boolean);
   if (!recipe) return `<p>Не удалось собрать меню.</p>`;
-  const miss = recipe.ingredients.filter((item) => !pantryHas(item.name));
   const pinned = Boolean(entry.pinned);
-  let shop = "Кладовая пока пустая — ниже полный список продуктов.";
-  if (state.pantry.length && miss.length) shop = `Докупить: ${miss.map((item) => item.name).join(", ")}`;
-  if (state.pantry.length && !miss.length) shop = "Все основные продукты уже есть.";
+  const shopAll = tomorrowShopping(dayRecipes);
+  const totalKcal = dayCalories(key);
   return `
     ${todayBand()}
+    <p class="kicker">Завтра · ${esc(formatLong(date))}</p>
+    <div class="meal-row">${SLOTS.map((slot) => mealCard(key, slot)).join("")}</div>
+    <p class="hint day-kcal">≈ ${totalKcal} ккал за день (три приёма)</p>
     <section class="hero">
       ${photoHTML(recipe, "hero-photo")}
       <div>
-        <p class="kicker">Завтра · ${esc(formatLong(date))}</p>
+        <p class="kicker">${esc(SLOT_LABEL[focus])}</p>
         <h1>${esc(recipe.name)}</h1>
         <p class="meta-line">${recipe.minutes} мин · ${recipe.calories} ккал · ${recipe.servings} ${plural(recipe.servings, "порция", "порции", "порций")}</p>
         <p class="desc">${esc(recipe.description)}</p>
-        <p class="why">${esc(explain(recipe))}</p>
+        <p class="why">${esc(explain(recipe, focus))}</p>
         <div class="badges">${badges(recipe).map((badge) => `<span>${esc(badge)}</span>`).join("")}</div>
         <h3>Что нужно</h3>
         ${ingredientList(recipe)}
-        <p class="shop-line ${state.pantry.length && !miss.length ? "ok-line" : ""}">${esc(shop)}</p>
+        <p class="shop-line ${shopAll.ok ? "ok-line" : ""}">${esc(shopAll.text)}</p>
         ${stepsBlock(recipe, true)}
         <div class="actions">
-          <button type="button" class="primary ${pinned ? "is-set" : ""}" data-action="accept" ${pinned ? "disabled" : ""}>${pinned ? "Стоит в меню" : "Готовлю это"}</button>
-          <button type="button" data-action="roll">Другое блюдо</button>
-          <button type="button" class="ghost" data-action="avoid">Не предлагать</button>
+          <button type="button" class="primary ${pinned ? "is-set" : ""}" data-action="accept" data-slot="${focus}" ${pinned ? "disabled" : ""}>${pinned ? "Стоит в меню" : "Готовлю это"}</button>
+          <button type="button" data-action="roll" data-slot="${focus}">Другое блюдо</button>
+          <button type="button" class="ghost" data-action="avoid" data-slot="${focus}">Не предлагать</button>
         </div>
       </div>
     </section>
@@ -513,7 +729,7 @@ function renderPantry() {
     <section class="page">
       <p class="kicker">Продукты</p>
       <h1>Что есть дома</h1>
-      <p class="lead">Отметьте, что уже куплено. Завтра и свободные дни месяца подстроятся сами. День, который вы закрепили, не меняется.</p>
+      <p class="lead">Отметьте, что уже куплено. Завтра и свободные дни месяца подстроятся сами. Приём, который вы закрепили, не меняется.</p>
       <div class="add-row">
         <input data-action="pantry-input" placeholder="Свой продукт или несколько через запятую" maxlength="80" autocomplete="off">
         <button type="button" class="primary" data-action="add-ingredient">Добавить</button>
@@ -569,18 +785,34 @@ function monthSwitcher() {
 function shoppingList(from, daysCount) {
   const map = new Map();
   for (let i = 0; i < daysCount; i += 1) {
-    const entry = state.days[iso(addDays(from, i))];
-    if (!entry || entry.status === "skipped") continue;
-    const recipe = recipeById(entry.recipeId);
-    if (!recipe) continue;
-    recipe.ingredients.forEach((item) => {
-      if (pantryHas(item.name)) return;
-      const id = norm(item.name);
-      if (!map.has(id)) map.set(id, { name: item.name, count: 0 });
-      map.get(id).count += 1;
+    const key = iso(addDays(from, i));
+    const day = state.days[key];
+    if (!day) continue;
+    SLOTS.forEach((slot) => {
+      const entry = day[slot];
+      if (!entry || entry.status === "skipped") return;
+      const recipe = recipeById(entry.recipeId);
+      if (!recipe) return;
+      recipe.ingredients.forEach((item) => {
+        if (pantryHas(item.name)) return;
+        const id = norm(item.name);
+        if (!map.has(id)) map.set(id, { name: item.name, count: 0 });
+        map.get(id).count += 1;
+      });
     });
   }
   return [...map.values()].sort((a, b) => b.count - a.count || a.name.localeCompare(b.name, "ru"));
+}
+
+function dayStatus(dateKey) {
+  const day = state.days[dateKey];
+  if (!day) return "";
+  const entries = SLOTS.map((slot) => day[slot]).filter((entry) => entry?.recipeId);
+  if (!entries.length) return "";
+  if (entries.every((entry) => entry.status === "cooked")) return "cooked";
+  if (entries.every((entry) => entry.status === "skipped")) return "skipped";
+  if (entries.some((entry) => entry.status === "planned" || entry.status === "cooked")) return "planned";
+  return "planned";
 }
 
 function renderMonth() {
@@ -594,14 +826,18 @@ function renderMonth() {
   for (let day = 1; day <= count; day += 1) {
     const date = new Date(state.year, state.month, day);
     const key = iso(date);
-    const entry = state.days[key];
-    const recipe = entry && recipeById(entry.recipeId);
+    const status = dayStatus(key);
     const classes = ["cal-day"];
     if (key === todayKey) classes.push("is-today");
     if (key === tomorrowKey) classes.push("is-tomorrow");
-    if (entry?.status) classes.push(entry.status);
-    const dot = entry?.status === "cooked" ? "cooked" : entry?.status === "skipped" ? "skipped" : entry?.status === "planned" ? "planned" : "";
-    cells += `<button type="button" class="${classes.join(" ")}" data-action="open-day" data-date="${key}"><span class="num">${day}</span>${recipe ? `<span class="dish kind-${kindClass(recipe.kind)}">${esc(recipe.name)}</span>` : `<span class="dish">—</span>`}${dot ? `<i class="dot ${dot}"></i>` : ""}</button>`;
+    if (status) classes.push(status);
+    const lines = SLOTS.map((slot) => {
+      const recipe = slotRecipe(key, slot);
+      if (!recipe) return `<span class="dish-line muted">—</span>`;
+      return `<span class="dish-line kind-${kindClass(recipe.kind)}"><em>${esc(SLOT_SHORT[slot])}</em> ${esc(recipe.name)}</span>`;
+    }).join("");
+    const dot = status === "cooked" ? "cooked" : status === "skipped" ? "skipped" : status === "planned" ? "planned" : "";
+    cells += `<button type="button" class="${classes.join(" ")}" data-action="open-day" data-date="${key}"><span class="num">${day}</span><span class="dish-lines">${lines}</span>${dot ? `<i class="dot ${dot}"></i>` : ""}</button>`;
   }
   const shop = shoppingList(startOfDay(new Date()), 7);
   const shopTitle = state.pantry.length ? "Докупить на 7 дней" : "Если покупать всё на 7 дней";
@@ -614,7 +850,7 @@ function renderMonth() {
         ${monthSwitcher()}
         <button type="button" class="text-btn" data-action="rebuild">Собрать заново</button>
       </div>
-      <p class="hint">Нажмите на день, чтобы заменить блюдо или отметить, что уже съели. Точка цвета: терракотовая — впереди, зелёная — уже было.</p>
+      <p class="hint">Нажмите на день — три приёма пищи. Точка цвета: терракотовая — впереди, зелёная — уже было.</p>
       <div class="cal-head">${WEEK_SHORT.map((day) => `<span>${day}</span>`).join("")}</div>
       <div class="cal">${cells}</div>
       <h2 class="section-title">${shopTitle}</h2>
@@ -630,12 +866,13 @@ function monthValues() {
   for (let day = 1; day <= count; day += 1) {
     const date = new Date(state.year, state.month, day);
     const key = iso(date);
-    const entry = state.days[key];
-    const recipe = entry && recipeById(entry.recipeId);
+    const calories = dayCalories(key);
+    const dayState = state.days[key];
     let status = "empty";
-    if (entry && recipe) {
-      if (entry.status === "cooked") status = "cooked";
-      else if (entry.status === "skipped") status = "skipped";
+    if (dayState && SLOTS.some((slot) => dayState[slot]?.recipeId)) {
+      const statuses = SLOTS.map((slot) => dayState[slot]).filter((entry) => entry?.recipeId).map((entry) => entry.status);
+      if (statuses.length && statuses.every((s) => s === "cooked")) status = "cooked";
+      else if (statuses.length && statuses.every((s) => s === "skipped")) status = "skipped";
       else if (key < todayKey) status = "unmarked";
       else status = "planned";
     }
@@ -643,9 +880,9 @@ function monthValues() {
       day,
       date,
       key,
-      recipe,
       status,
-      calories: recipe && status !== "skipped" && status !== "empty" ? recipe.calories : 0
+      calories: status !== "skipped" && status !== "empty" ? calories : 0,
+      names: daySummaryNames(key).join(" · ")
     });
   }
   return values;
@@ -659,7 +896,7 @@ function renderChartSvg(values) {
   const padT = 12;
   const innerW = width - padL - 8;
   const innerH = height - padB - padT;
-  const max = Math.max(800, ...values.map((item) => item.calories));
+  const max = Math.max(2400, ...values.map((item) => item.calories));
   const gap = 3;
   const barW = (innerW - gap * (values.length - 1)) / values.length;
   const fills = {
@@ -673,42 +910,54 @@ function renderChartSvg(values) {
     const barH = item.calories ? Math.max(6, (item.calories / max) * innerH) : 3;
     const x = padL + index * (barW + gap);
     const y = padT + innerH - barH;
-    const label = item.recipe ? `${item.day}. ${item.recipe.name}` : `${item.day}. пусто`;
+    const label = item.names ? `${item.day}. ${item.names}` : `${item.day}. пусто`;
     const text = item.day % 2 === 1
       ? `<text x="${(x + barW / 2).toFixed(1)}" y="${height - 6}" text-anchor="middle">${item.day}</text>`
       : "";
     return `<g data-action="open-day" data-date="${item.key}"><rect class="bar" x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${Math.max(barW, 1).toFixed(1)}" height="${barH.toFixed(1)}" rx="3" fill="${fills[item.status]}"><title>${esc(label)}</title></rect>${text}</g>`;
   });
-  return `<svg class="chart-svg" viewBox="0 0 ${width} ${height}" role="img" aria-label="Калории по дням: зелёные столбцы уже съедены, терракотовые ещё впереди">${parts.join("")}</svg>`;
+  return `<svg class="chart-svg" viewBox="0 0 ${width} ${height}" role="img" aria-label="Калории по дням (сумма трёх приёмов)">${parts.join("")}</svg>`;
 }
 
 function dayRow(item) {
-  return `<button type="button" class="day-row" data-action="open-day" data-date="${item.key}"><span class="when">${item.date.getDate()} ${MONTHS_GEN[item.date.getMonth()]}</span><span class="what">${esc(item.recipe.name)}</span><span class="kcal">${item.recipe.calories} ккал</span></button>`;
+  return `<button type="button" class="day-row" data-action="open-day" data-date="${item.key}"><span class="when">${item.date.getDate()} ${MONTHS_GEN[item.date.getMonth()]}</span><span class="what">${esc(item.names || "—")}</span><span class="kcal">${item.calories} ккал</span></button>`;
 }
 
 function allCookedEntries() {
-  return Object.entries(state.days)
-    .filter(([, day]) => day.status === "cooked" && recipeById(day.recipeId))
-    .map(([key, day]) => ({
-      key,
-      date: parseISO(key),
-      recipe: recipeById(day.recipeId),
-      note: day.note || ""
-    }))
-    .sort((a, b) => (a.key < b.key ? 1 : -1));
+  const list = [];
+  Object.entries(state.days).forEach(([key, day]) => {
+    SLOTS.forEach((slot) => {
+      const entry = day[slot];
+      if (entry?.status === "cooked" && recipeById(entry.recipeId)) {
+        list.push({
+          key,
+          slot,
+          date: parseISO(key),
+          recipe: recipeById(entry.recipeId),
+          note: entry.note || ""
+        });
+      }
+    });
+  });
+  return list.sort((a, b) => (a.key < b.key ? 1 : a.key > b.key ? -1 : SLOT_LABEL[a.slot].localeCompare(SLOT_LABEL[b.slot], "ru")));
 }
 
-function unmarkedPastDays(limit = 10) {
+function unmarkedPastSlots(limit = 12) {
   const today = startOfDay(new Date());
   const list = [];
   for (let i = 0; i < 45 && list.length < limit; i += 1) {
     const date = addDays(today, -i);
     const key = iso(date);
-    const entry = state.days[key];
-    if (!entry || entry.status === "cooked" || entry.status === "skipped") continue;
-    const recipe = recipeById(entry.recipeId);
-    if (!recipe) continue;
-    list.push({ key, date, recipe });
+    const day = state.days[key];
+    if (!day) continue;
+    SLOTS.forEach((slot) => {
+      if (list.length >= limit) return;
+      const entry = day[slot];
+      if (!entry?.recipeId || entry.status === "cooked" || entry.status === "skipped") return;
+      const recipe = recipeById(entry.recipeId);
+      if (!recipe) return;
+      list.push({ key, slot, date, recipe });
+    });
   }
   return list;
 }
@@ -720,18 +969,22 @@ function recipeOptions(selectedId) {
     .join("");
 }
 
+function slotOptions(selected) {
+  return SLOTS.map((slot) => `<option value="${slot}" ${slot === selected ? "selected" : ""}>${esc(SLOT_LABEL[slot])}</option>`).join("");
+}
+
 function historyCard(item) {
   return `
     <article class="history-card">
       ${photoHTML(item.recipe, "mini")}
       <div>
-        <p class="when">${esc(formatLong(item.date))}</p>
+        <p class="when">${esc(formatLong(item.date))} · ${esc(SLOT_LABEL[item.slot])}</p>
         <strong>${esc(item.recipe.name)}</strong>
         <p class="meta-line">${item.recipe.minutes} мин · ${item.recipe.calories} ккал${item.note ? ` · ${esc(item.note)}` : ""}</p>
       </div>
       <div class="history-actions">
         <button type="button" data-action="open-day" data-date="${item.key}">Открыть</button>
-        <button type="button" class="ghost" data-action="uncook" data-date="${item.key}">Убрать</button>
+        <button type="button" class="ghost" data-action="uncook" data-date="${item.key}" data-slot="${item.slot}">Убрать</button>
       </div>
     </article>
   `;
@@ -742,11 +995,27 @@ function renderHistory() {
   const todayKey = iso(startOfDay(new Date()));
   const cookedMonth = values.filter((item) => item.status === "cooked");
   const planned = values.filter((item) => item.status === "planned" && item.key > todayKey);
-  const known = values.filter((item) => item.recipe && item.status !== "skipped" && item.status !== "empty");
-  const avgMinutes = known.length ? Math.round(known.reduce((sum, item) => sum + item.recipe.minutes, 0) / known.length) : 0;
+  const known = values.filter((item) => item.calories > 0 && item.status !== "skipped" && item.status !== "empty");
+  const avgMinutes = (() => {
+    let total = 0;
+    let count = 0;
+    values.forEach((item) => {
+      const day = state.days[item.key];
+      if (!day) return;
+      SLOTS.forEach((slot) => {
+        const entry = day[slot];
+        if (!entry?.recipeId || entry.status === "skipped") return;
+        const recipe = recipeById(entry.recipeId);
+        if (!recipe) return;
+        total += recipe.minutes;
+        count += 1;
+      });
+    });
+    return count ? Math.round(total / count) : 0;
+  })();
   const cookedAll = allCookedEntries();
-  const pending = unmarkedPastDays(8);
-  const defaultRecipe = state.days[todayKey]?.recipeId || RECIPES[0].id;
+  const pending = unmarkedPastSlots(10);
+  const defaultRecipe = slotRecipe(todayKey, state.focusSlot)?.id || slotRecipe(todayKey, "lunch")?.id || RECIPES[0].id;
   const kinds = [
     ["суп", "#21556e"],
     ["горячее", "#b5522a"],
@@ -763,31 +1032,34 @@ function renderHistory() {
     <section class="page">
       <p class="kicker">Уже ели</p>
       <h1>Что уже было на столе</h1>
-      <p class="lead">Сюда пишите блюда, которые уже ели: за сегодня или за прошлые дни. Они больше не будут считаться «впереди», а меню на будущее подстроится.</p>
+      <p class="lead">Записывайте приём пищи отдельно: завтрак, обед или ужин. Меню на будущее подстроится.</p>
       <form class="log-form" data-action="log-form">
         <label>Дата
           <input type="date" name="date" data-action="log-date" value="${todayKey}" max="${todayKey}" required>
+        </label>
+        <label>Приём
+          <select name="slot" data-action="log-slot" required>${slotOptions(state.focusSlot)}</select>
         </label>
         <label>Блюдо
           <select name="recipe" data-action="log-recipe" required>${recipeOptions(defaultRecipe)}</select>
         </label>
         <label class="wide">Заметка <span class="optional">необязательно</span>
-          <input type="text" name="note" data-action="log-note" maxlength="80" placeholder="Например: на ужин, в гостях, полпорции">
+          <input type="text" name="note" data-action="log-note" maxlength="80" placeholder="Например: в гостях, полпорции">
         </label>
         <button type="submit" class="primary">Добавить в «уже ели»</button>
       </form>
       ${pending.length ? `
         <h2 class="section-title">Ещё не отмечено</h2>
-        <p class="hint">Дни с меню, но без отметки. Можно быстро зафиксировать.</p>
+        <p class="hint">Слоты с меню, но без отметки.</p>
         <div class="pending-list">
           ${pending.map((item) => `
             <div class="pending-row">
               <div>
-                <strong>${esc(formatShort(item.date))}</strong>
+                <strong>${esc(formatShort(item.date))} · ${esc(SLOT_LABEL[item.slot])}</strong>
                 <span>${esc(item.recipe.name)}</span>
               </div>
-              <button type="button" class="primary" data-action="cook" data-date="${item.key}">Уже съели</button>
-              <button type="button" data-action="skip" data-date="${item.key}">Не готовил</button>
+              <button type="button" class="primary" data-action="cook" data-date="${item.key}" data-slot="${item.slot}">Уже съели</button>
+              <button type="button" data-action="skip" data-date="${item.key}" data-slot="${item.slot}">Не готовил</button>
             </div>
           `).join("")}
         </div>
@@ -795,12 +1067,12 @@ function renderHistory() {
       <h2 class="section-title">История</h2>
       ${cookedAll.length
         ? `<div class="history-list">${cookedAll.slice(0, 40).map(historyCard).join("")}</div>${cookedAll.length > 40 ? `<p class="hint">Показаны последние 40 записей из ${cookedAll.length}.</p>` : ""}`
-        : `<p class="hint">Пока пусто. Добавьте блюдо формой выше или нажмите «Уже съели» на экране «Завтра».</p>`}
+        : `<p class="hint">Пока пусто. Добавьте приём формой выше или на экране «Завтра».</p>`}
       <div class="page-row" style="margin-top:28px">${monthSwitcher()}</div>
-      <p class="lead">График месяца: зелёное — уже съели, терракотовое — ещё впереди.</p>
+      <p class="lead">График месяца: сумма калорий за день (три приёма).</p>
       <div class="stats">
-        <div class="stat"><b>${cookedAll.length}</b><span>${plural(cookedAll.length, "запись в истории", "записи в истории", "записей в истории")}</span></div>
-        <div class="stat"><b>${cookedMonth.length}</b><span>${plural(cookedMonth.length, "блюдо в этом месяце", "блюда в этом месяце", "блюд в этом месяце")}</span></div>
+        <div class="stat"><b>${cookedAll.length}</b><span>${plural(cookedAll.length, "запись", "записи", "записей")}</span></div>
+        <div class="stat"><b>${cookedMonth.length}</b><span>${plural(cookedMonth.length, "день отмечен", "дня отмечено", "дней отмечено")}</span></div>
         <div class="stat"><b>${avgMinutes || "—"}</b><span>${avgMinutes ? "минут в среднем" : "пока нет меню"}</span></div>
       </div>
       <div class="chart-card">${renderChartSvg(values)}</div>
@@ -829,18 +1101,23 @@ function renderHistory() {
 function renderSheet(dateKey) {
   const sheet = document.getElementById("sheet");
   const date = parseISO(dateKey);
-  const entry = state.days[dateKey];
+  ensureDay(dateKey);
+  if (!SLOTS.includes(sheetSlot)) sheetSlot = "lunch";
+  const entry = dayEntry(dateKey, sheetSlot);
   const recipe = entry && recipeById(entry.recipeId);
   const today = startOfDay(new Date());
   const canCook = date <= today;
-  const alternatives = rank(dateKey)
+  const otherRecipes = SLOTS.filter((slot) => slot !== sheetSlot)
+    .map((slot) => recipeById(dayEntry(dateKey, slot)?.recipeId))
+    .filter(Boolean);
+  const alternatives = rank(dateKey, sheetSlot, otherRecipes)
     .map((item) => item.recipe)
     .filter((item) => item.id !== recipe?.id && !state.avoid.includes(item.id))
     .slice(0, 4);
   const statusText = entry?.status === "cooked"
     ? "Уже съели"
     : entry?.status === "skipped"
-      ? "В этот день не готовили"
+      ? "Не готовили"
       : date > today
         ? "В плане"
         : "Ещё не отмечено";
@@ -849,16 +1126,23 @@ function renderSheet(dateKey) {
   sheet.innerHTML = `
     <div class="backdrop" data-action="close-sheet"></div>
     <div class="card" role="dialog" aria-modal="true" aria-labelledby="sheet-title">
-      <p class="kicker">${esc(formatLong(date))} · ${esc(statusText)}</p>
-      ${recipe ? `<div class="sheet-top">${photoHTML(recipe, "mini")}<h2 id="sheet-title">${esc(recipe.name)}</h2></div><p class="meta-line">${recipe.minutes} мин · ${recipe.calories} ккал</p><p class="desc">${esc(recipe.description)}</p>${ingredientList(recipe)}${stepsBlock(recipe)}` : `<h2 id="sheet-title">Пустой день</h2>`}
+      <p class="kicker">${esc(formatLong(date))}</p>
+      <div class="slot-tabs" role="tablist">
+        ${SLOTS.map((slot) => `<button type="button" class="slot-tab ${sheetSlot === slot ? "active" : ""}" data-action="sheet-slot" data-slot="${slot}" role="tab" aria-selected="${sheetSlot === slot}">${esc(SLOT_LABEL[slot])}</button>`).join("")}
+      </div>
+      <p class="hint sheet-status">${esc(statusText)} · ≈ ${dayCalories(dateKey)} ккал за день</p>
+      ${recipe ? `<div class="sheet-top">${photoHTML(recipe, "mini")}<h2 id="sheet-title">${esc(recipe.name)}</h2></div><p class="meta-line">${recipe.minutes} мин · ${recipe.calories} ккал</p><p class="desc">${esc(recipe.description)}</p>${ingredientList(recipe)}${stepsBlock(recipe)}` : `<h2 id="sheet-title">Пустой слот</h2>`}
       <div class="actions">
-        ${canCook ? `<button type="button" class="primary" data-action="cook" data-date="${dateKey}">Уже съели</button>` : ""}
-        <button type="button" data-action="skip" data-date="${dateKey}">Не готовил</button>
-        <button type="button" class="ghost" data-action="auto-day" data-date="${dateKey}">Подобрать само</button>
+        ${canCook ? `<button type="button" class="primary" data-action="cook" data-date="${dateKey}" data-slot="${sheetSlot}">Уже съели</button>` : ""}
+        <button type="button" data-action="accept" data-date="${dateKey}" data-slot="${sheetSlot}">Закрепить</button>
+        <button type="button" data-action="roll" data-date="${dateKey}" data-slot="${sheetSlot}">Другое</button>
+        <button type="button" class="ghost" data-action="avoid" data-date="${dateKey}" data-slot="${sheetSlot}">Не предлагать</button>
+        <button type="button" data-action="skip" data-date="${dateKey}" data-slot="${sheetSlot}">Не готовил</button>
+        <button type="button" class="ghost" data-action="auto-slot" data-date="${dateKey}" data-slot="${sheetSlot}">Подобрать само</button>
         <button type="button" class="ghost" data-action="close-sheet">Закрыть</button>
       </div>
       <h3>Другие варианты</h3>
-      ${alternatives.map((item) => `<button type="button" class="alt" data-action="set-recipe" data-date="${dateKey}" data-id="${esc(item.id)}">${photoHTML(item, "mini")}<span><strong>${esc(item.name)}</strong><em>${item.minutes} мин · ${item.calories} ккал</em></span></button>`).join("")}
+      ${alternatives.map((item) => `<button type="button" class="alt" data-action="set-recipe" data-date="${dateKey}" data-slot="${sheetSlot}" data-id="${esc(item.id)}">${photoHTML(item, "mini")}<span><strong>${esc(item.name)}</strong><em>${item.minutes} мин · ${item.calories} ккал</em></span></button>`).join("")}
     </div>
   `;
 }
@@ -866,7 +1150,7 @@ function renderSheet(dateKey) {
 function captureFocus() {
   const el = document.activeElement;
   if (!el || !el.dataset) return null;
-  if (!["wish-text", "minutes", "pantry-input"].includes(el.dataset.action)) return null;
+  if (!["wish-text", "minutes", "pantry-input", "log-note"].includes(el.dataset.action)) return null;
   return { action: el.dataset.action, start: el.selectionStart, end: el.selectionEnd };
 }
 
@@ -909,6 +1193,11 @@ function setView(view) {
   history.replaceState(null, "", `#${view}`);
   save();
   render();
+}
+
+function actionSlot(button) {
+  if (button.dataset.slot && SLOTS.includes(button.dataset.slot)) return button.dataset.slot;
+  return state.focusSlot;
 }
 
 function addIngredients(raw) {
@@ -954,37 +1243,45 @@ function tomorrowKey() {
   return iso(addDays(startOfDay(new Date()), 1));
 }
 
-function acceptTomorrow() {
-  const key = tomorrowKey();
-  if (!state.days[key]) return;
-  state.days[key].pinned = true;
-  state.days[key].status = "planned";
+function sameDayOtherIds(dateKey, slot) {
+  const day = state.days[dateKey];
+  if (!day) return [];
+  return SLOTS.filter((s) => s !== slot).map((s) => day[s]?.recipeId).filter(Boolean);
+}
+
+function acceptSlot(dateKey, slot) {
+  const day = ensureDay(dateKey);
+  if (!day[slot]?.recipeId) return;
+  day[slot].pinned = true;
+  day[slot].status = "planned";
   save();
   render();
 }
 
-function rollTomorrow() {
-  const key = tomorrowKey();
-  const current = state.days[key]?.recipeId;
-  state.dayRoll[key] = (state.dayRoll[key] || 0) + 1;
-  let recipe = choose(key, [...idsAround(key, 3), ...forwardIds(key, 3), current]);
+function rollSlot(dateKey, slot) {
+  const day = ensureDay(dateKey);
+  const token = rollToken(dateKey, slot);
+  state.dayRoll[token] = (state.dayRoll[token] || 0) + 1;
+  const current = day[slot]?.recipeId;
+  const otherIds = sameDayOtherIds(dateKey, slot);
+  let recipe = choose(dateKey, slot, [...idsAround(dateKey, 3), ...forwardIds(dateKey, 3), current], otherIds);
   if (!recipe || recipe.id === current) {
-    const ranked = rank(key).map((item) => item.recipe).filter((item) => item.id !== current && !state.avoid.includes(item.id));
-    if (ranked.length) {
-      recipe = ranked[hash(`${key}|roll|${state.dayRoll[key]}`) % Math.min(5, ranked.length)];
-    }
+    const ranked = rank(dateKey, slot, otherIds.map((id) => recipeById(id)).filter(Boolean))
+      .map((item) => item.recipe)
+      .filter((item) => item.id !== current && !state.avoid.includes(item.id));
+    if (ranked.length) recipe = ranked[hash(`${token}|roll|${state.dayRoll[token]}`) % Math.min(5, ranked.length)];
   }
-  state.days[key] = { recipeId: recipe.id, status: "planned", pinned: true };
+  day[slot] = { recipeId: recipe.id, status: "planned", pinned: true, note: day[slot]?.note || "" };
   save();
   render();
 }
 
-function avoidTomorrow() {
-  const key = tomorrowKey();
-  const id = state.days[key]?.recipeId;
+function avoidSlot(dateKey, slot) {
+  const day = ensureDay(dateKey);
+  const id = day[slot]?.recipeId;
   if (id && !state.avoid.includes(id)) state.avoid.push(id);
-  if (state.days[key]) state.days[key].pinned = false;
-  rollTomorrow();
+  if (day[slot]) day[slot].pinned = false;
+  rollSlot(dateKey, slot);
 }
 
 function unavoid(id) {
@@ -993,10 +1290,12 @@ function unavoid(id) {
   render();
 }
 
-function cook(dateKey) {
-  const prev = state.days[dateKey];
-  const recipeId = prev && recipeById(prev.recipeId) ? prev.recipeId : choose(dateKey, idsAround(dateKey, 6)).id;
-  state.days[dateKey] = {
+function cook(dateKey, slot) {
+  const day = ensureDay(dateKey);
+  const prev = day[slot];
+  const otherIds = sameDayOtherIds(dateKey, slot);
+  const recipeId = prev && recipeById(prev.recipeId) ? prev.recipeId : choose(dateKey, slot, idsAround(dateKey, 6), otherIds).id;
+  day[slot] = {
     recipeId,
     status: "cooked",
     pinned: true,
@@ -1006,11 +1305,12 @@ function cook(dateKey) {
   render();
 }
 
-function logEaten(dateKey, recipeId, note) {
-  if (!recipeById(recipeId)) return;
+function logEaten(dateKey, slot, recipeId, note) {
+  if (!SLOTS.includes(slot) || !recipeById(recipeId)) return;
   const date = parseISO(dateKey);
   if (Number.isNaN(date.getTime()) || date > startOfDay(new Date())) return;
-  state.days[dateKey] = {
+  const day = ensureDay(dateKey);
+  day[slot] = {
     recipeId,
     status: "cooked",
     pinned: true,
@@ -1025,12 +1325,13 @@ function logEaten(dateKey, recipeId, note) {
   render();
 }
 
-function uncook(dateKey) {
-  const prev = state.days[dateKey];
+function uncook(dateKey, slot) {
+  const day = state.days[dateKey];
+  const prev = day?.[slot];
   if (!prev || !recipeById(prev.recipeId)) return;
   const today = startOfDay(new Date());
   const date = parseISO(dateKey);
-  state.days[dateKey] = {
+  day[slot] = {
     recipeId: prev.recipeId,
     status: "planned",
     pinned: date > today,
@@ -1040,34 +1341,42 @@ function uncook(dateKey) {
   render();
 }
 
-function skip(dateKey) {
-  const prev = state.days[dateKey];
-  const recipeId = prev && recipeById(prev.recipeId) ? prev.recipeId : choose(dateKey, []).id;
-  state.days[dateKey] = { recipeId, status: "skipped", pinned: true };
+function skip(dateKey, slot) {
+  const day = ensureDay(dateKey);
+  const prev = day[slot];
+  const otherIds = sameDayOtherIds(dateKey, slot);
+  const recipeId = prev && recipeById(prev.recipeId) ? prev.recipeId : choose(dateKey, slot, [], otherIds).id;
+  day[slot] = { recipeId, status: "skipped", pinned: true, note: prev?.note || "" };
   save();
   render();
 }
 
-function setRecipe(dateKey, id) {
-  if (!recipeById(id)) return;
-  const prev = state.days[dateKey];
-  state.days[dateKey] = {
+function setRecipe(dateKey, slot, id) {
+  if (!SLOTS.includes(slot) || !recipeById(id)) return;
+  const day = ensureDay(dateKey);
+  const prev = day[slot];
+  day[slot] = {
     recipeId: id,
     status: prev?.status === "cooked" ? "cooked" : "planned",
-    pinned: true
+    pinned: true,
+    note: prev?.note || ""
   };
   save();
   render();
 }
 
-function autoDay(dateKey) {
-  state.dayRoll[dateKey] = (state.dayRoll[dateKey] || 0) + 1;
-  const prev = state.days[dateKey];
-  const recipe = choose(dateKey, [...idsAround(dateKey, 4), ...forwardIds(dateKey, 3)]);
-  state.days[dateKey] = {
+function autoSlot(dateKey, slot) {
+  const token = rollToken(dateKey, slot);
+  state.dayRoll[token] = (state.dayRoll[token] || 0) + 1;
+  const day = ensureDay(dateKey);
+  const prev = day[slot];
+  const otherIds = sameDayOtherIds(dateKey, slot);
+  const recipe = choose(dateKey, slot, [...idsAround(dateKey, 4), ...forwardIds(dateKey, 3)], otherIds);
+  day[slot] = {
     recipeId: recipe.id,
     status: prev?.status === "cooked" ? "cooked" : "planned",
-    pinned: false
+    pinned: false,
+    note: prev?.note || ""
   };
   save();
   render();
@@ -1082,13 +1391,17 @@ function shiftMonth(delta) {
 }
 
 function rebuild() {
-  if (!confirm("Собрать будущее меню заново? Уже съеденное и дни «не готовил» останутся.")) return;
+  if (!confirm("Собрать будущее меню заново? Уже съеденное и слоты «не готовил» останутся.")) return;
   state.shuffle = (state.shuffle || 0) + 1;
   const today = startOfDay(new Date());
   Object.entries(state.days).forEach(([key, day]) => {
     if (parseISO(key) < today) return;
-    if (day.status === "cooked" || day.status === "skipped") return;
-    day.pinned = false;
+    SLOTS.forEach((slot) => {
+      const entry = day[slot];
+      if (!entry) return;
+      if (entry.status === "cooked" || entry.status === "skipped") return;
+      entry.pinned = false;
+    });
   });
   refreshPlan();
   render();
@@ -1101,6 +1414,7 @@ function resetAll() {
   state = defaultState();
   state.view = view;
   openDate = null;
+  sheetSlot = "lunch";
   refreshPlan();
   render();
 }
@@ -1122,25 +1436,33 @@ function onClick(event) {
   else if (action === "preset") togglePreset(button.dataset.name);
   else if (action === "remove-ingredient") removeIngredient(button.dataset.name);
   else if (action === "chip") toggleChip(button.dataset.chip);
-  else if (action === "accept") acceptTomorrow();
-  else if (action === "roll") rollTomorrow();
-  else if (action === "avoid") avoidTomorrow();
+  else if (action === "focus-slot") {
+    state.focusSlot = actionSlot(button);
+    save();
+    render();
+  } else if (action === "accept") acceptSlot(button.dataset.date || tomorrowKey(), actionSlot(button));
+  else if (action === "roll") rollSlot(button.dataset.date || tomorrowKey(), actionSlot(button));
+  else if (action === "avoid") avoidSlot(button.dataset.date || tomorrowKey(), actionSlot(button));
   else if (action === "unavoid") unavoid(button.dataset.id);
   else if (action === "open-day") {
     openDate = button.dataset.date;
+    sheetSlot = state.focusSlot;
+    render();
+  } else if (action === "sheet-slot") {
+    sheetSlot = actionSlot(button);
     render();
   } else if (action === "close-sheet") {
     openDate = null;
     render();
-  } else if (action === "cook") cook(button.dataset.date);
-  else if (action === "skip") skip(button.dataset.date);
-  else if (action === "set-recipe") setRecipe(button.dataset.date, button.dataset.id);
-  else if (action === "auto-day") autoDay(button.dataset.date);
+  } else if (action === "cook") cook(button.dataset.date, actionSlot(button));
+  else if (action === "skip") skip(button.dataset.date, actionSlot(button));
+  else if (action === "set-recipe") setRecipe(button.dataset.date, actionSlot(button), button.dataset.id);
+  else if (action === "auto-slot") autoSlot(button.dataset.date, actionSlot(button));
   else if (action === "prev-month") shiftMonth(-1);
   else if (action === "next-month") shiftMonth(1);
   else if (action === "rebuild") rebuild();
   else if (action === "reset") resetAll();
-  else if (action === "uncook") uncook(button.dataset.date);
+  else if (action === "uncook") uncook(button.dataset.date, actionSlot(button));
 }
 
 function onSubmit(event) {
@@ -1148,10 +1470,11 @@ function onSubmit(event) {
   if (!form) return;
   event.preventDefault();
   const date = form.querySelector("[data-action='log-date']")?.value;
+  const slot = form.querySelector("[data-action='log-slot']")?.value;
   const recipeId = form.querySelector("[data-action='log-recipe']")?.value;
   const note = form.querySelector("[data-action='log-note']")?.value || "";
-  if (!date || !recipeId) return;
-  logEaten(date, recipeId, note);
+  if (!date || !slot || !recipeId) return;
+  logEaten(date, slot, recipeId, note);
 }
 
 function onInput(event) {
@@ -1199,9 +1522,9 @@ function boot() {
   RECIPES.forEach(buildStems);
   state = load();
   state.avoid = state.avoid.filter((id) => recipeById(id));
-  const hash = location.hash.replace("#", "");
-  if (hash === "chart") state.view = "history";
-  else if (VIEWS.includes(hash)) state.view = hash;
+  const route = location.hash.replace("#", "");
+  if (route === "chart") state.view = "history";
+  else if (VIEWS.includes(route)) state.view = route;
   refreshPlan();
   render();
   document.addEventListener("click", onClick);
