@@ -340,6 +340,81 @@ function recipeProtein(recipe) {
   return null;
 }
 
+function recipeHay(recipe) {
+  return norm(`${recipe.id} ${recipe.name} ${recipe.words || ""} ${recipe.kind} ${recipe.ingredients.map((item) => item.name).join(" ")}`);
+}
+
+function recipeFamilies(recipe) {
+  if (!recipe) return [];
+  const hay = recipeHay(recipe);
+  const families = new Set();
+  if (recipe.kind === "суп" || /борщ|щи|уха|солян|харчо|рассольник|окрош|суп|бульон|похлеб/.test(hay)) families.add("soup");
+  if (recipe.kind === "салат" || /салат|винегрет|капрез|шуб|мимоз|оливье/.test(hay)) families.add("salad");
+  if (/паста|макар|спагет|лапш|карбонар|болоньез|песто|лазань/.test(hay)) families.add("pasta");
+  if (/картоф|драник|пюре/.test(hay)) families.add("potato");
+  if ((/жарен|поджар|драник|фри|румян/.test(hay) && /картоф/.test(hay)) || /драник|поджарк/.test(hay)) families.add("fried-potato");
+  if (/рис|плов|булгур|гречк|перлов|пшен|каша/.test(hay)) families.add("grain");
+  if (/пельмен|вареник|dumpling/.test(hay)) families.add("dumplings");
+  if (/блины|блинчик|сырник|оладь/.test(hay)) families.add("pancakes");
+  if (recipe.sweet || /сладк|мёд|ягод.*каш|творожн.*запекан/.test(hay)) families.add("sweet");
+  if (/куриц|индейк/.test(hay)) families.add("poultry");
+  if (/говяд|свин|фарш|бекон|колбас/.test(hay)) families.add("red-meat");
+  if (/рыб|лосос|селед|тунец/.test(hay) || recipe.fish) families.add("fish");
+  if (/яиц|омлет|яичниц|шакшук/.test(hay)) families.add("eggs");
+  if (/пицц|бургер|шаурм|хот-дог/.test(hay)) families.add("fast-comfort");
+  return [...families];
+}
+
+const FAMILY_PENALTY = {
+  "fried-potato": 95,
+  potato: 55,
+  pasta: 45,
+  soup: 40,
+  sweet: 50,
+  pancakes: 55,
+  dumplings: 50,
+  poultry: 35,
+  "red-meat": 35,
+  fish: 35,
+  grain: 28,
+  salad: 25,
+  eggs: 30,
+  "fast-comfort": 45
+};
+
+function recipesAroundDate(dateKey, daysBack = 5, daysForward = 1) {
+  const date = parseISO(dateKey);
+  const list = [];
+  for (let i = -daysBack; i <= daysForward; i += 1) {
+    if (!i) continue;
+    const day = state.days[iso(addDays(date, i))];
+    if (!day) continue;
+    SLOTS.forEach((slot) => {
+      const recipe = recipeById(day[slot]?.recipeId);
+      if (recipe) list.push({ recipe, daysAway: Math.abs(i), status: day[slot]?.status || "planned" });
+    });
+  }
+  return list;
+}
+
+function recentFamilyPenalty(recipe, dateKey) {
+  const recent = recipesAroundDate(dateKey, 5, 1);
+  if (!recent.length) return 0;
+  const families = recipeFamilies(recipe);
+  if (!families.length) return 0;
+  let penalty = 0;
+  recent.forEach(({ recipe: other, daysAway, status }) => {
+    const shared = recipeFamilies(other).filter((family) => families.includes(family));
+    shared.forEach((family) => {
+      const base = FAMILY_PENALTY[family] || 20;
+      const closeness = daysAway <= 2 ? 1 : daysAway <= 3 ? 0.75 : 0.5;
+      const cookedBoost = status === "cooked" ? 1.25 : 1;
+      penalty -= base * closeness * cookedBoost;
+    });
+  });
+  return penalty;
+}
+
 function balanceAdjust(recipe, slot, otherRecipes) {
   let adj = 0;
   const others = (otherRecipes || []).filter(Boolean);
@@ -352,6 +427,14 @@ function balanceAdjust(recipe, slot, otherRecipes) {
 
   const protein = recipeProtein(recipe);
   if (protein && others.some((item) => recipeProtein(item) === protein)) adj -= 48;
+
+  const myFamilies = recipeFamilies(recipe);
+  others.forEach((item) => {
+    recipeFamilies(item).forEach((family) => {
+      if (!myFamilies.includes(family)) return;
+      adj -= (FAMILY_PENALTY[family] || 20) * 0.85;
+    });
+  });
 
   if (slot === "breakfast") {
     if (recipe.meals.includes("завтрак") || recipe.kind === "завтрак") adj += 22;
@@ -414,7 +497,7 @@ function rank(dateKey, slot, sameDayOthers) {
   const others = sameDayOthers || [];
   return RECIPES.map((recipe) => {
     const jitter = (hash(`${dateKey}:${slot}:${recipe.id}:${state.shuffle || 0}`) % 100) / 100 * 8;
-    const score = scoreRecipe(recipe) + balanceAdjust(recipe, slot, others) + jitter;
+    const score = scoreRecipe(recipe) + balanceAdjust(recipe, slot, others) + recentFamilyPenalty(recipe, dateKey) + jitter;
     return { recipe, score };
   }).sort((a, b) => b.score - a.score);
 }
@@ -427,7 +510,12 @@ function choose(dateKey, slot, recentIds, sameDayIds) {
   const notAvoid = ranked.filter((item) => !avoid.has(item.recipe.id));
   const base = notAvoid.length ? notAvoid : ranked;
   const fresh = base.filter((item) => !recent.has(item.recipe.id));
-  const source = fresh.length ? fresh : base;
+  let source = fresh.length ? fresh : base;
+
+  // жёстче убираем то же семейство на ближайшие дни (жареная картошка и т.п.)
+  const saturated = source.filter((item) => recentFamilyPenalty(item.recipe, dateKey) > -55);
+  if (saturated.length) source = saturated;
+
   const best = source[0] ? source[0].score : 0;
   let pool = source.filter((item) => best - item.score <= 5);
   if (!pool.length) pool = source.slice(0, 1);
