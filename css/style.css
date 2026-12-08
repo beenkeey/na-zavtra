@@ -302,7 +302,15 @@ h3 {
 
 .steps summary { cursor: pointer; font-weight: 750; }
 .steps ol { margin: 10px 0 4px; padding-left: 18px; }
-.steps li { margin: 6px 0; }
+.steps li { margin: 8px 0; line-height: 1.45; }
+.cook-tip {
+  margin: 10px 0 4px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: var(--sun);
+  color: var(--ink);
+  line-height: 1.45;
+}
 
 .actions { margin-top: 8px; }
 
